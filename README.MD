@@ -2,7 +2,8 @@
 
 Изолированное окружение для **Claude Code** на macOS и Linux: одна команда `claude-docker`
 поднимает одноразовый контейнер (Ubuntu 24.04) с `pyenv`, `poetry`, git и набором CLI-инструментов,
-монтирует текущую папку проекта в `/workspace` и запускает Claude Code. После выхода контейнер
+монтирует текущую папку проекта в `/workspace` и запускает Claude Code (или OpenAI Codex —
+`claude-docker --agent codex`). После выхода контейнер
 удаляется, но логин, история, настройки Claude, скомпилированные Python и venv Poetry с
 зависимостями сохраняются.
 
@@ -41,10 +42,11 @@
 
 | Слой | За что отвечает | Где живёт |
 | --- | --- | --- |
-| `Dockerfile` | Что умеет окружение (Ubuntu + инструменты + pyenv + poetry + Claude Code) | `<env>/Dockerfile` |
-| `start.sh` + `entrypoint.sh` + `setup-python-env.sh` | Как запускается сессия: `start.sh` поднимает контейнер, запечённый в образ `entrypoint.sh` готовит venv и стартует Claude (общий с devcontainer `setup-python-env.sh`) | `<env>/*.sh` → образ `/usr/local/bin` |
+| `Dockerfile` | Что умеет окружение (Ubuntu + инструменты + pyenv + poetry + Claude Code + Codex) | `<env>/Dockerfile` |
+| `start.sh` + `entrypoint.sh` + `setup-python-env.sh` | Как запускается сессия: `start.sh` поднимает контейнер, запечённый в образ `entrypoint.sh` готовит venv и стартует агента — Claude или Codex (общий с devcontainer `setup-python-env.sh`) | `<env>/*.sh` → образ `/usr/local/bin` |
 | `.python-version` + `pyproject.toml` | Что нужно проекту (версия Python + зависимости) | в проекте, на хосте |
 | Состояние Claude | Авторизация, история, настройки, permissions, skills, hooks | `<env>/state` |
+| Состояние Codex | `auth.json`, `config.toml`, история Codex; монтируется в `CODEX_HOME=/root/.codex`, не в git | `<env>/codex-state` |
 | Docker volumes | Скомпилированные pyenv-Python, venv/кэш Poetry и кэш npm (для MCP через npx) | `claude-pyenv-versions`, `claude-poetry-cache`, `claude-npm-cache` |
 | `/workspace` | Текущий проект с хоста (bind-mount) | папка проекта |
 | `mcp.json` *(опц.)* | Конфиг MCP-серверов с токенами; монтируется в `/root/mcp.json`, не в git | `<env>/mcp.json` |
@@ -109,11 +111,11 @@ git clone https://github.com/ddncurds/claude-docker.git ~/.claude-docker
 
 | Файл | Роль |
 | --- | --- |
-| `Dockerfile` | Образ: Ubuntu 24.04 + CLI-инструменты + pyenv + poetry + Claude Code |
+| `Dockerfile` | Образ: Ubuntu 24.04 + CLI-инструменты + pyenv + poetry + Claude Code + Codex CLI |
 | `start.sh` | Лаунчер: собирает образ при отсутствии, поднимает одноразовый контейнер, монтирует проект/состояние/кэши |
-| `entrypoint.sh` | Команда контейнера: баннер → проверка логина → подготовка venv → активация → `exec claude` (с `--shell` — баннер → `exec bash`) |
+| `entrypoint.sh` | Команда контейнера: баннер → проверка логина → подготовка venv → активация → `exec claude` (с `--agent codex` — `codex remote-control start` → `exec codex`, с `--shell` — баннер → `exec bash`) |
 | `setup-python-env.sh` | Подготовка venv (pyenv + poetry). Общая копия для лаунчера и devcontainer |
-| `.dockerignore` | Исключает `state/` и `mcp.json` из контекста сборки |
+| `.dockerignore` | Исключает `state/`, `codex-state/` и `mcp.json` из контекста сборки |
 
 Правки этих файлов применяются пересборкой образа (см. [Обслуживание](#обслуживание)).
 
@@ -260,6 +262,33 @@ claude    # Claude можно запустить вручную из этого 
   (см. [Обслуживание](#обслуживание)), иначе старый образ проигнорирует `--shell` и запустит Claude.
 - `claude-docker --help` — список аргументов; неизвестный аргумент — ошибка.
 
+### Выбор агента: Claude или Codex
+
+```bash
+claude-docker                  # Claude Code (по умолчанию)
+claude-docker --agent codex    # OpenAI Codex CLI (то же: -a codex, -agent codex, --agent=codex)
+```
+
+Контейнер, маунты, кэши, `.env.claude-docker` и подготовка/активация venv — те же; меняется только
+команда в конце `entrypoint.sh`: `exec codex` вместо `exec claude`. Неизвестное имя агента — ошибка.
+Перед `exec codex` `entrypoint.sh` запускает `codex remote-control start` — app-server демон Codex
+с включённым remote control (подключение к сессии извне; код пары — `codex remote-control pair`).
+Демон живёт, пока жив контейнер; если он не стартовал, Codex всё равно запускается.
+С `--shell` агент не стартует вовсе (флаг `--agent` игнорируется) — обе команды доступны из шелла.
+
+- **Логин Codex** хранится в `<env>/codex-state` (в контейнере — `CODEX_HOME=/root/.codex`), отдельно
+  от `state/` Claude, не в git. Каталог монтируется в **любом** режиме, так что `codex`, запущенный из
+  шелла, тоже залогинен. Если `auth.json` ещё нет (и не задан `OPENAI_API_KEY`), `entrypoint.sh`
+  перед стартом запускает `codex login --device-auth`: открой ссылку в браузере на хосте и введи
+  код. Обычный вход из TUI Codex ждёт callback на `localhost:1455` внутри контейнера — из браузера
+  хоста он недостижим, поэтому device-код. Вместо логина можно положить `OPENAI_API_KEY=…` в
+  `.env.claude-docker`.
+- **MCP**: `mcp.json` подключается только к Claude. У Codex свой конфиг —
+  `codex-state/config.toml` (секции `[mcp_servers.<имя>]`).
+- **Память**: Codex читает `AGENTS.md`, а не `CLAUDE.md`, поэтому обещания из `state/CLAUDE.md`
+  (venv активирован и т.д.) он не видит. Глобальные инструкции для него — `codex-state/AGENTS.md`.
+- Флаг обрабатывает `entrypoint.sh` в образе — после обновления репозитория пересобери образ.
+
 ---
 
 ## Python и виртуальное окружение
@@ -390,6 +419,7 @@ python -c "import os; print(os.environ['DATABASE_HOST'])"   # что реаль�
 | Переменная | Значение | Зачем | Где задаётся |
 | --- | --- | --- | --- |
 | `CLAUDE_CONFIG_DIR` | `/root/.claude` | Состояние/логин Claude + `CLAUDE.md` в примонтированном каталоге | `start.sh` |
+| `CODEX_HOME` | `/root/.codex` | Состояние/логин Codex (`auth.json`, `config.toml`) в примонтированном `codex-state/` | `Dockerfile`, `start.sh` |
 | `PYENV_ROOT` | `/root/.pyenv` | Корень pyenv; версии — в `versions/` (volume) | `Dockerfile` |
 | `POETRY_VIRTUALENVS_IN_PROJECT` | `false` | Не подхватывать/не трогать локальный `/workspace/.venv` с Mac | `Dockerfile` |
 | `VIRTUAL_ENV` | путь venv Poetry | Сигнал «venv активен» | `entrypoint.sh` (после `poetry install`) |
@@ -409,7 +439,7 @@ python -c "import os; print(os.environ['DATABASE_HOST'])"   # что реаль�
 # пересобрать образ после правки Dockerfile
 docker build -t claude-code-dev ~/.claude-docker
 
-# полная пересборка (подтянуть свежие pyenv, Poetry и Claude Code)
+# полная пересборка (подтянуть свежие pyenv, Poetry, Claude Code и Codex)
 docker build --no-cache -t claude-code-dev ~/.claude-docker
 ```
 
@@ -463,7 +493,8 @@ cp ~/.claude-docker/.devcontainer/devcontainer.json .devcontainer/
 > этот `source=` в скопированном `devcontainer.json` на свой путь до `state/`.
 
 Подключение: расширение **Dev Containers** → **Reopen in Container**, дальше `claude` в терминале
-(первый раз — `/login`). Отличия от лаунчера: контейнер персистентный (без `--rm`), «с нуля» —
+(первый раз — `/login`) или `codex` (первый раз — `codex login --device-auth`; состояние в
+`codex-state/`, каталог на хосте создаёт `initializeCommand`). Отличия от лаунчера: контейнер персистентный (без `--rm`), «с нуля» —
 через **Rebuild Container**; логин переживает rebuild. Здесь `start.sh`/`entrypoint.sh` не выполняются,
 поэтому подготовку venv делает тот же запечённый `setup-python-env.sh`, вызванный из `postCreateCommand`.
 `.env.claude-docker` devcontainer тоже не подхватывает (это логика `start.sh`) — переменные для
@@ -484,6 +515,9 @@ cp ~/.claude-docker/.devcontainer/devcontainer.json .devcontainer/
 - **Клиенты БД/кэша**: `psql`, `redis-cli`, `nc` — проверить коннект к сервисам проекта на хосте
   (см. [Сервисы проекта](#сервисы-проекта-бд-и-redis-в-docker)). Только клиенты, серверов в образе нет.
 - **Dev**: git, jq, ripgrep, tree, vim, build-essential.
+- **OpenAI Codex CLI** (`codex`, npm-пакет `@openai/codex`) — альтернативный агент, запускается
+  через `claude-docker --agent codex` (см. [Выбор агента](#выбор-агента-claude-или-codex)). Версия
+  фиксируется при сборке; свежую подтягивает `docker build --no-cache`.
 - **OpenSpec** ([openspec.dev](https://openspec.dev)) — спек-ориентированная разработка; CLI
   `openspec` стоит глобально (npm-пакет `@fission-ai/openspec`, телеметрия выключена через
   `OPENSPEC_TELEMETRY=0`). Автоматически в проект он **ничего не пишет**: инициализация —
@@ -516,6 +550,8 @@ cp ~/.claude-docker/.devcontainer/devcontainer.json .devcontainer/
 | `pyenv install` падает / версия не встала | Смотри вывод `pyenv install` в логах старта (там `BUILD FAILED` и какой библиотеки не хватило); недостающий `*-dev` пакет добавь в `Dockerfile` и пересобери. После неудачной сборки почисти том: `docker volume rm claude-pyenv-versions` |
 | pyenv не подхватывает версию | Нужен файл `.python-version` или `.python_version` с полной версией (`3.11.6`); без него venv строится на системном Python |
 | Долгий первый старт Python-проекта | pyenv компилирует CPython из исходников — разово, потом из volume `claude-pyenv-versions` |
+| `--agent codex` стартует Claude | Старый образ без поддержки флага — пересобери (см. [Обслуживание](#обслуживание)) |
+| Codex: команды падают с ошибкой песочницы (landlock/seccomp) | Встроенная песочница Codex может не работать внутри Docker. Контейнер и так одноразовая песочница: в `codex-state/config.toml` задай `sandbox_mode = "danger-full-access"` |
 | Ссылка логина не отдаёт код автоматически | Callback идёт на localhost внутри контейнера — используй ручной ввод кода из браузера |
 | `Connection refused … localhost:5432` в тестах | `localhost` внутри контейнера — это сам контейнер. Нужен `host.docker.internal` — см. [Сервисы проекта](#сервисы-проекта-бд-и-redis-в-docker) |
 | `host.docker.internal` не резолвится | Строки `🌐 Хост: …` в логах старта нет: контейнер запущен не через `start.sh` (в devcontainer нужен `runArgs` с `--add-host`) |
@@ -529,5 +565,6 @@ cp ~/.claude-docker/.devcontainer/devcontainer.json .devcontainer/
 
 ```bash
 cd ~/Projects/<project>
-claude-docker
+claude-docker                  # Claude Code
+claude-docker --agent codex    # или Codex
 ```

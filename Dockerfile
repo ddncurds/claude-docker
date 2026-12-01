@@ -45,6 +45,13 @@ ENV OPENSPEC_TELEMETRY=0
 RUN npm install -g @fission-ai/openspec@latest \
     && npm cache clean --force
 
+# OpenAI Codex CLI — альтернативный агент (`claude-docker --agent codex`). Ставим глобально через
+# npm (Node 22 выше). Состояние/логин Codex — в CODEX_HOME=/root/.codex, туда start.sh монтирует
+# <env>/codex-state (отдельно от state/ Claude), поэтому логин переживает --rm.
+ENV CODEX_HOME=/root/.codex
+RUN npm install -g @openai/codex@latest \
+    && npm cache clean --force
+
 # pyenv — управление версиями Python. Компиляция кэшируется в volume /root/.pyenv/versions.
 ENV PYENV_ROOT=/root/.pyenv
 RUN curl -fsSL https://pyenv.run | bash

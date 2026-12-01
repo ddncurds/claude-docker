@@ -4,19 +4,31 @@ set -euo pipefail
 PROJECT_DIR="$(pwd)"
 IMAGE="claude-code-dev"
 
-# Режим сессии. По умолчанию — Claude с автонастройкой Python. С --shell — голый bash
-# без setup-python-env.sh и без claude: для сложных проектов (фронт + бэкенд), где
-# окружение проще поставить руками. Claude потом можно запустить из шелла командой `claude`.
-MODE="claude"
+# Режим сессии. По умолчанию — агент с автонастройкой Python. С --shell — голый bash
+# без setup-python-env.sh и без агента: для сложных проектов (фронт + бэкенд), где
+# окружение проще поставить руками. Агента потом можно запустить из шелла (`claude` / `codex`).
+# --agent выбирает, какой агент стартует: claude (по умолчанию) или codex.
+MODE="agent"
+AGENT="claude"
+usage() {
+    echo "Usage: claude-docker [--agent claude|codex] [--shell]"
+    echo "  (без аргументов)      контейнер + настройка venv + Claude Code"
+    echo "  -a, --agent <name>    какой агент запустить: claude (по умолчанию) или codex"
+    echo "  -s, --shell           контейнер с bash: без настройки окружения и без агента"
+}
 while [ $# -gt 0 ]; do
     case "$1" in
         -s|--shell) MODE="shell" ;;
-        -h|--help)
-            echo "Usage: claude-docker [--shell]"
-            echo "  (без аргументов)  контейнер + настройка venv + Claude Code"
-            echo "  -s, --shell       контейнер с bash: без настройки окружения и без Claude"
-            exit 0
+        -a|-agent|--agent)
+            if [ $# -lt 2 ]; then
+                echo "❌ $1 requires a value: claude or codex" >&2
+                exit 2
+            fi
+            AGENT="$2"
+            shift
             ;;
+        --agent=*) AGENT="${1#--agent=}" ;;
+        -h|--help) usage; exit 0 ;;
         *)
             echo "❌ Unknown argument: $1 (see claude-docker --help)" >&2
             exit 2
@@ -24,6 +36,13 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+case "$AGENT" in
+    claude|codex) ;;
+    *)
+        echo "❌ Unknown agent: $AGENT (expected: claude or codex)" >&2
+        exit 2
+        ;;
+esac
 
 # Каталог окружения = каталог самого скрипта, а НЕ захардкоженный ~/.claude-docker:
 # репозиторий можно клонировать куда угодно (на Linux это обычно не ~/.claude-docker),
@@ -43,6 +62,12 @@ ENV_DIR="$(cd -- "$(dirname -- "$SELF")" && pwd)"
 # Благодаря CLAUDE_CONFIG_DIR сюда лягут и .credentials.json, и .claude.json.
 CLAUDE_STATE="$ENV_DIR/state"
 mkdir -p "$CLAUDE_STATE"
+
+# Состояние Codex (auth.json, config.toml, история) — свой каталог рядом, НЕ внутри state/:
+# монтируется в CODEX_HOME=/root/.codex. Монтируем всегда (и для claude), чтобы codex,
+# запущенный вручную из шелла или из сессии Claude, тоже помнил логин.
+CODEX_STATE="$ENV_DIR/codex-state"
+mkdir -p "$CODEX_STATE"
 
 if ! docker info >/dev/null 2>&1; then
     echo "❌ Docker is not available."
@@ -89,16 +114,23 @@ if [ -f "$ENV_FILE" ]; then
     echo "🧩 Env: подключаю переопределения из $ENV_FILE"
 fi
 
-# Логика сессии (подготовка venv + активация + exec claude) запечена в образ
+# Логика сессии (подготовка venv + активация + exec агента) запечена в образ
 # как entrypoint.sh (Dockerfile CMD) — единая копия, общая с devcontainer'ом.
-# В режиме --shell передаём entrypoint.sh флаг явно (это перебивает CMD образа).
+# Для --shell или --agent codex передаём entrypoint.sh флаги явно (это перебивает CMD образа);
+# дефолт (claude) идёт через CMD, чтобы не ломать совместимость со старыми образами.
 CMD_ARGS=()
-[ "$MODE" = "shell" ] && CMD_ARGS=(entrypoint.sh --shell)
+if [ "$MODE" = "shell" ]; then
+    CMD_ARGS=(entrypoint.sh --shell)
+elif [ "$AGENT" != "claude" ]; then
+    CMD_ARGS=(entrypoint.sh --agent "$AGENT")
+fi
 docker run --rm -it \
     --name "claude-${SAFE_NAME}-$$" \
     -v "$PROJECT_DIR:/workspace" \
     -v "$CLAUDE_STATE:/root/.claude" \
     -e CLAUDE_CONFIG_DIR=/root/.claude \
+    -v "$CODEX_STATE:/root/.codex" \
+    -e CODEX_HOME=/root/.codex \
     -v claude-pyenv-versions:/root/.pyenv/versions \
     -v claude-poetry-cache:/root/.cache/pypoetry \
     -v claude-npm-cache:/root/.npm \

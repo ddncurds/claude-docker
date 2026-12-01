@@ -1,4 +1,5 @@
 state/
+codex-state/
 .claude/.cc-writes/
 mcp.json
 /rules

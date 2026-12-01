@@ -74,7 +74,9 @@ Responsibilities are deliberately split across layers (see README "Как это
 
 - **`Dockerfile`** — *what the environment can do*: Ubuntu 24.04 + system tools (PDF/OCR via
   poppler/tesseract with eng+rus, packet analysis via tshark/tcpdump, git/jq/ripgrep), the CPython
-  build deps, `pyenv`, `poetry`, and the Claude Code native installer. Both the Poetry and Claude
+  build deps, `pyenv`, `poetry`, the Claude Code native installer, and the OpenAI Codex CLI
+  (npm `@openai/codex`, alternative agent via `claude-docker --agent codex`; its state lives in the
+  gitignored `codex-state/` mounted at `CODEX_HOME=/root/.codex`). Both the Poetry and Claude
   binaries land in `/root/.local/bin` (not `/root/.claude`, which is the mounted state dir).
 - **`start.sh`** — *how a session is launched*: bind-mounts the current project into `/workspace`,
   mounts persistent state and caches, sets env vars, then `exec claude`. Uses `--rm` so the
